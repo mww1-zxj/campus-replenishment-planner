@@ -7,8 +7,7 @@ from datetime import date
 from pathlib import Path
 
 from planner.data import DEMO_DIR, read_data, write_demo
-from planner.simulation import POLICIES, SCENARIOS, Settings, simulate
-from planner.segmentation import BUFFER_RULES
+from planner.simulation import COVERAGE_WINDOW_DAYS, POLICIES, SCENARIOS, Settings, simulate
 
 
 def write_csv(path: Path, rows: list[dict], columns: tuple[str, ...] = ()) -> None:
@@ -44,10 +43,10 @@ def write_report(path: Path, rows: list[dict], settings: Settings) -> None:
         )
     lines += [
         "",
-        f"高库存门槛：现货的前瞻覆盖天数 > {settings.overflow_days}，有现货但预测为零同样预警。",
+        f"高库存门槛：现货按未来 {COVERAGE_WINDOW_DAYS} 天日均预测需求计算的前瞻覆盖天数 > {settings.overflow_days}，有现货但未来 {COVERAGE_WINDOW_DAYS} 天预测为零同样预警。",
         "DOH 用日均期末库存金额除以日均实际销货成本。Bias = Σ(预测 − 实际) / Σ实际，正值代表高估。",
         "加急采购额包含商品采购款和固定加急费，已计入采购总额。平均库存金额按日末现货成本计算。",
-        "关键 SKU 为优先级 ≥ 3 的商品。备用金对照在同一总预算内进行，取消预留后全额进入常规资金池。",
+        "关键 SKU 为优先级 ≥ 3 的商品（风险分层对其施加至少 2 天覆盖底线与 P95 分位数的 VED 保底）。备用金对照在同一总预算内进行，取消预留后全额进入常规资金池。",
         "每组只对同一批需求与供应冲击比较。该报告展示单次可重复仿真，策略排序会随输入变化。",
     ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -64,6 +63,7 @@ def main() -> None:
     backtest.add_argument("--budget", type=int, default=2000, help="周期采购预算（元）")
     backtest.add_argument("--reserve", type=int, default=100, help="加急备用金（元）")
     backtest.add_argument("--cover-days", type=int, default=5)
+    backtest.add_argument("--delay-days", type=int, default=2, help="情景中部分常规订单延迟天数")
     backtest.add_argument("--overflow-days", type=int, default=14, help="高库存覆盖门槛")
     backtest.add_argument("--week-start", type=date.fromisoformat, help="Excel 明细起始日，默认最近七个评估日")
     backtest.add_argument("--no-excel", action="store_true", help="只生成 CSV 与 Markdown，无需 openpyxl")
@@ -73,8 +73,9 @@ def main() -> None:
         return
     try:
         settings = Settings(args.budget * 100, args.reserve * 100, args.cover_days,
-                            overflow_days=args.overflow_days)
+                            delay_days=args.delay_days, overflow_days=args.overflow_days)
         products, records = read_data(args.data)
+        by_sku = {p.sku: p for p in products}
         results = [simulate(products, records, policy, scenario, settings)
                    for scenario in SCENARIOS for policy in POLICIES]
         no_reserve = simulate(products, records, "adaptive", "combined",
@@ -95,9 +96,17 @@ def main() -> None:
     write_csv(args.output / "metrics.csv", metrics)
     write_report(args.output / "report.md", metrics, settings)
     write_csv(args.output / "abc_xyz.csv", [
-        {"sku": sku, "abc_xyz": seg.code, "warmup_value_yuan": seg.value_cents / 100,
-         "share": seg.share, "cumulative_share": seg.cumulative_share, "cv": seg.cv,
-         "buffer_days": BUFFER_RULES[seg.code][0], "quantile": BUFFER_RULES[seg.code][1]}
+        {
+            "sku": sku,
+            "priority": by_sku[sku].priority,
+            "abc_xyz": seg.code,
+            "warmup_value_yuan": seg.value_cents / 100,
+            "share": seg.share,
+            "cumulative_share": seg.cumulative_share,
+            "cv": seg.cv,
+            "buffer_days": seg.effective_buffer_rule(by_sku[sku].priority)[0],
+            "quantile": seg.effective_buffer_rule(by_sku[sku].priority)[1],
+        }
         for sku, seg in selected.segments.items()
     ])
     if excel is not None:

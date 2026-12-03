@@ -9,7 +9,9 @@ from statistics import mean
 from planner.allocation import Option, allocate
 from planner.data import HISTORY_DAYS, DailyDemand, Product, validate
 from planner.forecast import choose_model, normalize, positive_error_buffer, profile
-from planner.segmentation import BUFFER_RULES, Segment, classify
+from planner.segmentation import BUFFER_RULES, CRITICAL_BUFFER_FLOOR, Segment, classify
+
+COVERAGE_WINDOW_DAYS = 7
 
 POLICIES = {
     "fixed": "固定安全库存",
@@ -142,14 +144,15 @@ def cover_buffer(demand: tuple[float, ...], lead: int, days: int) -> float:
 
 
 def safety_stock(policy: str, product: Product, history: list[float],
-                 demand: tuple[float, ...], model: str, settings: Settings, segment: Segment) -> int:
+                 demand: tuple[float, ...], model: str, settings: Settings, segment: Segment,
+                 lead_factor: float = 1.0) -> int:
     if policy == "fixed":
         return product.fixed_buffer
     if policy == "cover":
         return math.ceil(cover_buffer(demand, product.lead, settings.cover_days))
-    floor_days, quantile = segment.buffer_rule
+    floor_days, quantile = segment.effective_buffer_rule(product.priority)
     floor = cover_buffer(demand, product.lead, floor_days)
-    uncertainty = positive_error_buffer(history, product.lead, model, quantile)
+    uncertainty = positive_error_buffer(history, product.lead, model, quantile) * lead_factor
     return math.ceil(max(floor, uncertainty))
 
 
@@ -223,7 +226,7 @@ def simulate(products: tuple[Product, ...], records: list[DailyDemand], policy: 
     initial_regular = settings.budget_cents - settings.reserve_cents
     regular_left, rush_left = 0, 0
     segments = classify(products, {sku: history[:HISTORY_DAYS] for sku, history in actual.items()})
-    max_buffer_days = max(days for days, _ in BUFFER_RULES.values())
+    max_buffer_days = max(CRITICAL_BUFFER_FLOOR[0], *(days for days, _ in BUFFER_RULES.values()))
     result = Result(policy, scenario, [], [], [], segments)
 
     for i, day in enumerate(dates[HISTORY_DAYS:], HISTORY_DAYS):
@@ -232,6 +235,7 @@ def simulate(products: tuple[Product, ...], records: list[DailyDemand], policy: 
         if elapsed % settings.cycle_days == 0:
             regular_left, rush_left = initial_regular, settings.reserve_cents
         plans = {}
+        weekly_average = {}
         received = {}
         delayed = set()
         for p in products:
@@ -247,10 +251,16 @@ def simulate(products: tuple[Product, ...], records: list[DailyDemand], policy: 
                 receipts[order.expected - i] += order.units
             history = normalize(actual[sku][:i], factors[sku][:i])
             model = choose_model(history)
-            horizon = p.lead + max(settings.cover_days, settings.review_days, max_buffer_days)
+            horizon = max(
+                COVERAGE_WINDOW_DAYS,
+                p.lead + max(settings.cover_days, settings.review_days, max_buffer_days),
+            )
             calendar = factors[sku][i:i + horizon]
-            demand = profile(history, calendar + [1.0] * (horizon - len(calendar)), model)
-            safety = safety_stock(policy, p, history, demand, model, settings, segments[sku])
+            future_factors = calendar + [1.0] * (horizon - len(calendar))
+            demand = profile(history, future_factors, model)
+            lead_factor = mean(future_factors[:p.lead])
+            safety = safety_stock(policy, p, history, demand, model, settings, segments[sku], lead_factor)
+            weekly_average[sku] = mean(demand[:COVERAGE_WINDOW_DAYS])
             plans[sku] = ItemPlan(p, stock[sku], dict(receipts), demand[:p.lead + settings.review_days], model, safety)
 
         before = {sku: plan.project() for sku, plan in plans.items()}
@@ -286,8 +296,7 @@ def simulate(products: tuple[Product, ...], records: list[DailyDemand], policy: 
             saved_early = max(0.0, sum(before[sku].lost[:p.lead]) - sum(after_rush[sku].lost[:p.lead]))
             sold = min(plan.stock, demand)
             stock[sku] = plan.stock - sold
-            average = mean(plan.demand[:p.lead])
-            coverage, excess = inventory_risk(plan.stock, average, settings.overflow_days)
+            coverage, excess = inventory_risk(plan.stock, weekly_average[sku], settings.overflow_days)
             signals = []
             if shortage_offset == 0:
                 signals.append("今日预计缺货")

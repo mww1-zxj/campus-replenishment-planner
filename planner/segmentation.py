@@ -5,6 +5,8 @@ from statistics import mean, pstdev
 from planner.data import Product
 
 XYZ_THRESHOLDS = (0.30, 0.60)
+CRITICAL_PRIORITY = 3
+CRITICAL_BUFFER_FLOOR = (2, 0.95)
 BUFFER_RULES = {
     "AX": (2, 0.90), "AY": (2, 0.95), "AZ": (3, 0.97),
     "BX": (1, 0.85), "BY": (1, 0.90), "BZ": (2, 0.95),
@@ -23,6 +25,15 @@ class Segment:
     @property
     def buffer_rule(self) -> tuple[int, float]:
         return BUFFER_RULES[self.code]
+
+    def effective_buffer_rule(self, priority: int) -> tuple[int, float]:
+        floor_days, quantile = self.buffer_rule
+        if priority >= CRITICAL_PRIORITY:
+            return (
+                max(floor_days, CRITICAL_BUFFER_FLOOR[0]),
+                max(quantile, CRITICAL_BUFFER_FLOOR[1]),
+            )
+        return floor_days, quantile
 
 
 def classify(products: tuple[Product, ...], histories: dict[str, list[int]]) -> dict[str, Segment]:

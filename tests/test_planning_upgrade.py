@@ -1,13 +1,19 @@
+import csv
+import subprocess
+import sys
 import unittest
 from dataclasses import replace
-from datetime import timedelta
+from datetime import date, timedelta
 from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from openpyxl import load_workbook
 
-from planner.data import demo_data
-from planner.segmentation import BUFFER_RULES, classify
-from planner.simulation import POLICIES, Settings, inventory_risk, simulate
+from planner.data import DailyDemand, demo_data
+from planner.forecast import METHODS
+from planner.segmentation import BUFFER_RULES, Segment, classify
+from planner.simulation import POLICIES, Settings, inventory_risk, safety_stock, simulate
 from planner.workbook import weekly_pack
 
 
@@ -77,3 +83,50 @@ class PlanningUpgradeTests(unittest.TestCase):
         self.assertGreater(len(workbook["异常预警清单"]["A"]), 5)
         with self.assertRaises(ValueError):
             weekly_pack(self.result, self.strategies, self.settings, start - timedelta(days=15))
+
+    def test_ved_critical_floor_and_lead_factor_uncertainty_scaling(self):
+        self.assertEqual(Segment("AX", 100, 0.5, 0.5, 0.2).effective_buffer_rule(3), (2, 0.95))
+        self.assertEqual(Segment("BY", 100, 0.2, 0.8, 0.4).effective_buffer_rule(3), (2, 0.95))
+        self.assertEqual(Segment("AZ", 100, 0.5, 0.5, 0.8).effective_buffer_rule(3), (3, 0.97))
+        self.assertEqual(Segment("BY", 100, 0.2, 0.8, 0.4).effective_buffer_rule(2), (1, 0.90))
+
+        product = replace(self.products[0], lead=3, priority=1)
+        segment = Segment("CX", 100, 0.1, 1.0, 0.2)
+        history = [10.0 if i % 7 else 25.0 for i in range(42)]
+        low_floor_demand = (0.0,) * 10
+        base_ss = safety_stock("adaptive", product, history, low_floor_demand,
+                               METHODS[0], self.settings, segment, lead_factor=1.0)
+        peak_ss = safety_stock("adaptive", product, history, low_floor_demand,
+                               METHODS[0], self.settings, segment, lead_factor=1.5)
+        self.assertGreater(peak_ss, base_ss)
+
+    def test_high_inventory_uses_seven_day_forecast_window(self):
+        product = replace(self.products[2], lead=2, opening_stock=140)
+        start = date(2026, 8, 24)
+        records = []
+        for offset in range(50):
+            day = start + timedelta(days=offset)
+            factor = 0.5 if offset in (42, 43) else 1.0
+            records.append(DailyDemand(day, product.sku, 10, factor))
+        sim = simulate((product,), records, "adaptive", "normal",
+                       Settings(budget_cents=0, reserve_cents=0, overflow_days=14))
+        first_day = sim.items[0]
+        # 2-day mean would be 5.0 (coverage 28.0 > 14); 7-day mean is (5+5+10*5)/7 = 60/7 ~= 8.57 (coverage 16.33)
+        self.assertAlmostEqual(first_day["coverage_days"], round(140 / (60 / 7), 2))
+
+    def test_cli_backtest_supports_delay_days_argument(self):
+        root = Path(__file__).resolve().parents[1]
+        with TemporaryDirectory() as temp:
+            out = Path(temp)
+            proc = subprocess.run(
+                [sys.executable, "-m", "planner.cli", "backtest",
+                 "--output", str(out), "--delay-days", "0", "--no-excel"],
+                cwd=root, check=True, capture_output=True, text=True,
+            )
+            self.assertIn("已导出", proc.stdout)
+            with (out / "metrics.csv").open(encoding="utf-8-sig") as handle:
+                rows = {(r["scenario"], r["policy"]): r for r in csv.DictReader(handle)}
+            self.assertEqual(rows["normal", "adaptive"]["lost_units"],
+                             rows["delay", "adaptive"]["lost_units"])
+            self.assertEqual(rows["normal", "adaptive"]["avg_inventory_yuan"],
+                             rows["delay", "adaptive"]["avg_inventory_yuan"])

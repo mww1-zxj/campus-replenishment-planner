@@ -1,0 +1,154 @@
+from dataclasses import replace
+
+import altair as alt
+import pandas as pd
+import streamlit as st
+
+from planner.data import DEMO_DIR, read_data
+from planner.simulation import POLICIES, SCENARIOS, Settings, simulate
+
+st.set_page_config(page_title="校园补货计划", page_icon="📦", layout="wide")
+st.markdown(
+    """
+    <style>
+    .stApp {background:#f6f8fc}
+    .hero {background:#152b3c; color:#e9f1f8; padding:24px 32px;
+           border-radius:16px; margin:4px 0 20px}
+    .hero h1 {color:#ffffff; margin:0; font-size:2.15rem; line-height:1.3}
+    .hero p {margin:10px 0 0; color:#c9dfed}
+    [data-testid="stMetric"] {background:white; border:1px solid #dde6ee;
+                              border-radius:12px; padding:10px 14px}
+    </style>
+    <div class="hero"><h1>校园便利店补货计划</h1>
+    <p>查看未来缺货风险、安排采购，并比较预算有限时的保供效果。</p></div>
+    """,
+    unsafe_allow_html=True,
+)
+
+TABLE_COLUMNS = {
+    "sku": "SKU", "name": "商品", "priority": "保供优先级", "supplier": "供应商",
+    "stock_open": "期初现货", "open_order_units": "已下单未到货", "coverage_days": "预计覆盖天数",
+    "lead_days": "常规到货天数", "safety_stock": "安全库存", "reorder_point": "补货点",
+    "first_shortage_in_days": "预计首次短缺（天后）", "forecast_today": "当日预计需求",
+    "forecast_model": "预测方法", "regular_units": "常规采购", "rush_units": "加急采购",
+    "order_cost_yuan": "采购金额（元）", "projected_avoided_loss": "预计避免缺货（件）",
+    "rush_avoided_early_loss": "加急预计避免到货前缺货（件）",
+    "alerts": "异常或动作", "received": "本日实收", "day": "日期",
+}
+ORDER_COLUMNS = {
+    "day": "下单日期", "sku": "SKU", "mode": "采购方式", "quantity": "数量",
+    "cost_yuan": "金额（元，含加急费）", "original_eta": "原承诺到货日期",
+}
+
+
+@st.cache_data(show_spinner=False)
+def run_plans(scenario: str, settings: Settings):
+    products, demand = read_data(DEMO_DIR)
+    alternatives = {policy: simulate(products, demand, policy, scenario, settings)
+                    for policy in POLICIES}
+    without_reserve = simulate(products, demand, "adaptive", scenario,
+                               replace(settings, reserve_cents=0))
+    return alternatives, without_reserve
+
+
+def download_csv(label: str, table: pd.DataFrame, name: str) -> None:
+    st.download_button(label, table.to_csv(index=False).encode("utf-8-sig"), name, "text/csv")
+
+
+with st.sidebar:
+    st.header("仿真设置")
+    scenario = st.selectbox("需求与供应情景", SCENARIOS, format_func=SCENARIOS.get, index=3)
+    strategy = st.selectbox("查看补货策略", POLICIES, format_func=POLICIES.get, index=2)
+    budget = st.slider("28 天周期采购预算（元）", 600, 4000, 2000, step=50)
+    reserve = st.slider("其中加急备用金（元）", 0, 500, 100, step=10)
+    cover_days = st.slider("固定覆盖策略的安全天数", 1, 14, 5)
+    delay_days = st.slider("情景中的部分常规订单延迟（天）", 0, 7, 2)
+    st.caption("数据为可复现的模拟数据。所有策略使用相同的需求、初始库存和采购规则。")
+
+settings = Settings(budget * 100, reserve * 100, cover_days, delay_days=delay_days)
+with st.spinner("计算补货计划与对照回测…"):
+    all_plans, no_reserve = run_plans(scenario, settings)
+selected = all_plans[strategy]
+days = pd.DataFrame(selected.days)
+items = pd.DataFrame(selected.items)
+orders = pd.DataFrame(selected.orders, columns=[*ORDER_COLUMNS, "simulated_arrival"])
+operations, review, audit = st.tabs(["补货工作台", "策略回测", "商品与订单"])
+
+with operations:
+    st.subheader("逐日采购建议")
+    selected_day = st.selectbox("计划日期", days["day"].tolist(), index=0, format_func=str)
+    day_row = days.loc[days["day"] == selected_day].iloc[0]
+    selected_items = items.loc[items["day"] == selected_day].copy()
+    has_order = (selected_items["regular_units"] + selected_items["rush_units"]) > 0
+    columns = st.columns(4)
+    columns[0].metric("建议采购 SKU", int(has_order.sum()))
+    columns[1].metric("当日采购承诺", f"¥{day_row['buy_yuan']:,.2f}")
+    columns[2].metric("常规采购余额（下单后）", f"¥{day_row['regular_left_yuan']:,.2f}")
+    columns[3].metric("加急剩余额度（下单后）", f"¥{day_row['reserve_left_yuan']:,.2f}")
+    exceptions_only = st.checkbox("仅显示有异常或采购动作的商品", value=True)
+    display = selected_items.loc[has_order | (selected_items["alerts"] != "正常")] if exceptions_only else selected_items
+    display = display.sort_values(["first_shortage_in_days", "priority"], ascending=[True, False])
+    visible = ["sku", "name", "alerts", "stock_open", "open_order_units", "coverage_days",
+               "safety_stock", "first_shortage_in_days", "regular_units", "rush_units",
+               "order_cost_yuan", "projected_avoided_loss"]
+    st.dataframe(display[visible].rename(columns=TABLE_COLUMNS), hide_index=True, width="stretch")
+    st.caption("预计首次短缺基于本日下单前的在手库存和已知在途。预计避免缺货件数按已选采购量重新模拟。")
+    day_orders = orders.loc[orders["day"] == selected_day, list(ORDER_COLUMNS)]
+    download_csv("下载当日采购单 CSV", day_orders.rename(columns=ORDER_COLUMNS), f"orders-{selected_day}.csv")
+
+with review:
+    st.subheader("同一情景下的策略对照")
+    metrics = pd.DataFrame([value.metrics() for value in all_plans.values()])
+    metrics["policy"] = metrics["policy"].map(POLICIES)
+    labels = {
+        "policy": "策略", "fill_rate": "数量满足率", "critical_fill_rate": "关键 SKU 满足率",
+        "forecast_wape": "预测 WAPE", "lost_units": "未满足件数", "stockout_sku_days": "SKU 缺货天数",
+        "avg_inventory_yuan": "平均库存金额", "buy_yuan": "采购总额",
+        "rush_yuan": "加急采购额", "rush_orders": "加急订单数", "budget_limited_sku_days": "预算限配 SKU 天数",
+    }
+    left, right = st.columns(2)
+    for container, metric, axis, fmt in (
+        (left, "avg_inventory_yuan", "平均库存金额（元）", ".0f"),
+        (right, "lost_units", "未满足需求（件）", "d"),
+    ):
+        with container:
+            chart = alt.Chart(metrics).mark_bar(cornerRadiusTopLeft=4, cornerRadiusTopRight=4).encode(
+                x=alt.X("policy:N", title=None, axis=alt.Axis(labelAngle=0)),
+                y=alt.Y(f"{metric}:Q", title=axis),
+                color=alt.Color("policy:N", legend=None, scale=alt.Scale(
+                    domain=list(POLICIES.values()), range=["#758ba8", "#1c7581", "#1555aa"],
+                )),
+                tooltip=[alt.Tooltip("policy:N", title="策略"), alt.Tooltip(f"{metric}:Q", title=axis, format=fmt)],
+            ).properties(height=240)
+            st.altair_chart(chart, width="stretch")
+    formatted = metrics[list(labels)].copy()
+    for field in ("fill_rate", "critical_fill_rate", "forecast_wape"):
+        formatted[field] = formatted[field].map(lambda v: "—" if pd.isna(v) else f"{v:.2%}")
+    for field in ("avg_inventory_yuan", "buy_yuan", "rush_yuan"):
+        formatted[field] = formatted[field].map(lambda v: f"¥{v:,.2f}")
+    st.dataframe(formatted.rename(columns=labels), hide_index=True, width="stretch")
+    baseline = no_reserve.metrics()
+    adaptive = all_plans["adaptive"].metrics()
+    st.markdown("**加急备用金对照 · 风险分层策略**")
+    st.write(
+        f"在 ¥{budget:,} 相同总预算下，预留 ¥{reserve:,} 时有 **{adaptive['lost_units']} 件**"
+        f"未满足需求。全部预算开放给常规采购时有 **{baseline['lost_units']} 件**。"
+    )
+    st.caption("加急采购额含商品采购款和运费。数量满足率以总需求件数为分母。外部激增和晚到情景用于压力测试。")
+    download_csv("下载策略指标 CSV", metrics, "strategy-metrics.csv")
+
+with audit:
+    st.subheader("商品库存和供需变化")
+    sku = st.selectbox("选择商品", items["sku"].unique().tolist(),
+                       format_func=lambda value: items.loc[items["sku"] == value, "name"].iloc[0])
+    series = items.loc[items["sku"] == sku]
+    plot = series.set_index("day")[["stock_close", "safety_stock", "demand", "forecast_today"]]
+    plot.columns = ["日末库存", "安全库存", "实际需求", "预计需求"]
+    st.line_chart(plot, x_label="日期", y_label="件数", height=315)
+    st.caption("实际需求是仿真事后数据，包含缺货时未成交的需求。库存图使用日末库存。")
+    st.markdown("**订单到货记录 · 事后核对**")
+    order_history = orders.loc[orders["sku"] == sku].rename(columns={
+        **ORDER_COLUMNS, "simulated_arrival": "仿真实际到货日期",
+    })
+    st.dataframe(order_history, width="stretch", hide_index=True)
+    download_csv("下载逐日计划明细 CSV", items, "daily-plan.csv")

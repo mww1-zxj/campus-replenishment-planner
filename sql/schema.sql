@@ -6,7 +6,7 @@ CREATE TABLE IF NOT EXISTS sku_master (
     name VARCHAR(100) NOT NULL,
     supplier VARCHAR(100) NOT NULL,
     unit_cents INT UNSIGNED NOT NULL,
-    lead INT UNSIGNED NOT NULL,
+    `lead` INT UNSIGNED NOT NULL,
     pack INT UNSIGNED NOT NULL,
     minimum INT UNSIGNED NOT NULL,
     opening_stock INT UNSIGNED NOT NULL,

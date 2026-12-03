@@ -5,6 +5,8 @@ import pandas as pd
 import streamlit as st
 
 from planner.data import DEMO_DIR, read_data
+from planner.segmentation import BUFFER_RULES
+from planner.workbook import weekly_pack
 from planner.simulation import POLICIES, SCENARIOS, Settings, simulate
 
 st.set_page_config(page_title="校园补货计划", page_icon="📦", layout="wide")
@@ -33,7 +35,7 @@ TABLE_COLUMNS = {
     "forecast_model": "预测方法", "regular_units": "常规采购", "rush_units": "加急采购",
     "order_cost_yuan": "采购金额（元）", "projected_avoided_loss": "预计避免缺货（件）",
     "rush_avoided_early_loss": "加急预计避免到货前缺货（件）",
-    "alerts": "异常或动作", "received": "本日实收", "day": "日期",
+    "abc_xyz": "ABC-XYZ", "alerts": "异常或动作", "received": "本日实收", "day": "日期",
 }
 ORDER_COLUMNS = {
     "day": "下单日期", "sku": "SKU", "mode": "采购方式", "quantity": "数量",
@@ -48,6 +50,7 @@ def run_plans(scenario: str, settings: Settings):
                     for policy in POLICIES}
     without_reserve = simulate(products, demand, "adaptive", scenario,
                                replace(settings, reserve_cents=0))
+    without_reserve.policy = "adaptive_no_reserve"
     return alternatives, without_reserve
 
 
@@ -63,16 +66,17 @@ with st.sidebar:
     reserve = st.slider("其中加急备用金（元）", 0, 500, 100, step=10)
     cover_days = st.slider("固定覆盖策略的安全天数", 1, 14, 5)
     delay_days = st.slider("情景中的部分常规订单延迟（天）", 0, 7, 2)
+    overflow_days = st.slider("高库存覆盖门槛（天）", 7, 35, 14)
     st.caption("数据为可复现的模拟数据。所有策略使用相同的需求、初始库存和采购规则。")
 
-settings = Settings(budget * 100, reserve * 100, cover_days, delay_days=delay_days)
+settings = Settings(budget * 100, reserve * 100, cover_days, delay_days=delay_days, overflow_days=overflow_days)
 with st.spinner("计算补货计划与对照回测…"):
     all_plans, no_reserve = run_plans(scenario, settings)
 selected = all_plans[strategy]
 days = pd.DataFrame(selected.days)
 items = pd.DataFrame(selected.items)
 orders = pd.DataFrame(selected.orders, columns=[*ORDER_COLUMNS, "simulated_arrival"])
-operations, review, audit = st.tabs(["补货工作台", "策略回测", "商品与订单"])
+operations, review, segmentation, audit = st.tabs(["补货工作台", "策略回测", "ABC-XYZ 分类", "商品与订单"])
 
 with operations:
     st.subheader("逐日采购建议")
@@ -80,21 +84,32 @@ with operations:
     day_row = days.loc[days["day"] == selected_day].iloc[0]
     selected_items = items.loc[items["day"] == selected_day].copy()
     has_order = (selected_items["regular_units"] + selected_items["rush_units"]) > 0
-    columns = st.columns(4)
+    columns = st.columns(5)
     columns[0].metric("建议采购 SKU", int(has_order.sum()))
     columns[1].metric("当日采购承诺", f"¥{day_row['buy_yuan']:,.2f}")
     columns[2].metric("常规采购余额（下单后）", f"¥{day_row['regular_left_yuan']:,.2f}")
     columns[3].metric("加急剩余额度（下单后）", f"¥{day_row['reserve_left_yuan']:,.2f}")
+    columns[4].metric("高库存 SKU", int(selected_items["high_inventory"].sum()))
     exceptions_only = st.checkbox("仅显示有异常或采购动作的商品", value=True)
     display = selected_items.loc[has_order | (selected_items["alerts"] != "正常")] if exceptions_only else selected_items
     display = display.sort_values(["first_shortage_in_days", "priority"], ascending=[True, False])
-    visible = ["sku", "name", "alerts", "stock_open", "open_order_units", "coverage_days",
+    visible = ["sku", "name", "abc_xyz", "alerts", "stock_open", "open_order_units", "coverage_days",
                "safety_stock", "first_shortage_in_days", "regular_units", "rush_units",
                "order_cost_yuan", "projected_avoided_loss"]
     st.dataframe(display[visible].rename(columns=TABLE_COLUMNS), hide_index=True, width="stretch")
-    st.caption("预计首次短缺基于本日下单前的在手库存和已知在途。预计避免缺货件数按已选采购量重新模拟。")
+    st.caption("预计短缺基于下单前的在手和已知在途。高库存按现货覆盖门槛判断，有现货但交期内预测为零也预警。")
     day_orders = orders.loc[orders["day"] == selected_day, list(ORDER_COLUMNS)]
-    download_csv("下载当日采购单 CSV", day_orders.rename(columns=ORDER_COLUMNS), f"orders-{selected_day}.csv")
+    actions = st.columns([1, 2])
+    with actions[0]:
+        download_csv("下载当日采购单 CSV", day_orders.rename(columns=ORDER_COLUMNS), f"orders-{selected_day}.csv")
+    with actions[1]:
+        st.download_button(
+            "下载周度补货 Excel",
+            weekly_pack(selected, [*all_plans.values(), no_reserve], settings, selected_day),
+            "weekly_replenishment_pack.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    st.caption("Excel 明细从所选日期开始取最多七个评估日；复盘 KPI 使用完整评估期。")
 
 with review:
     st.subheader("同一情景下的策略对照")
@@ -102,10 +117,19 @@ with review:
     metrics["policy"] = metrics["policy"].map(POLICIES)
     labels = {
         "policy": "策略", "fill_rate": "数量满足率", "critical_fill_rate": "关键 SKU 满足率",
-        "forecast_wape": "预测 WAPE", "lost_units": "未满足件数", "stockout_sku_days": "SKU 缺货天数",
+        "forecast_wape": "预测 WAPE", "forecast_bias": "Forecast Bias", "doh": "DOH（天）",
+        "lost_units": "未满足件数", "stockout_sku_days": "SKU 缺货天数",
+        "high_inventory_sku_days": "高库存 SKU 天数",
         "avg_inventory_yuan": "平均库存金额", "buy_yuan": "采购总额",
         "rush_yuan": "加急采购额", "rush_orders": "加急订单数", "budget_limited_sku_days": "预算限配 SKU 天数",
     }
+    current = all_plans[strategy].metrics()
+    kpis = st.columns(3)
+    kpis[0].metric("数量满足率", f"{current['fill_rate']:.2%}" if current["fill_rate"] is not None else "—")
+    bias = current["forecast_bias"]
+    bias_label = "高估" if bias and bias > 0 else "低估" if bias else "持平"
+    kpis[1].metric("Forecast Bias", "—" if bias is None else f"{bias:+.2%} · {bias_label}")
+    kpis[2].metric("DOH（天）", "—" if current["doh"] is None else f"{current['doh']:.2f}")
     left, right = st.columns(2)
     for container, metric, axis, fmt in (
         (left, "avg_inventory_yuan", "平均库存金额（元）", ".0f"),
@@ -124,6 +148,8 @@ with review:
     formatted = metrics[list(labels)].copy()
     for field in ("fill_rate", "critical_fill_rate", "forecast_wape"):
         formatted[field] = formatted[field].map(lambda v: "—" if pd.isna(v) else f"{v:.2%}")
+    formatted["forecast_bias"] = formatted["forecast_bias"].map(lambda v: "—" if pd.isna(v) else f"{v:+.2%}")
+    formatted["doh"] = formatted["doh"].map(lambda v: "—" if pd.isna(v) else f"{v:.2f}")
     for field in ("avg_inventory_yuan", "buy_yuan", "rush_yuan"):
         formatted[field] = formatted[field].map(lambda v: f"¥{v:,.2f}")
     st.dataframe(formatted.rename(columns=labels), hide_index=True, width="stretch")
@@ -134,8 +160,30 @@ with review:
         f"在 ¥{budget:,} 相同总预算下，预留 ¥{reserve:,} 时有 **{adaptive['lost_units']} 件**"
         f"未满足需求。全部预算开放给常规采购时有 **{baseline['lost_units']} 件**。"
     )
-    st.caption("加急采购额含商品采购款和运费。数量满足率以总需求件数为分母。外部激增和晚到情景用于压力测试。")
+    st.caption("Bias 为正表示系统性高估，为负表示低估。DOH＝日均期末库存金额 ÷ 日均实际销货成本；区别于工作台的前瞻覆盖天数。")
     download_csv("下载策略指标 CSV", metrics, "strategy-metrics.csv")
+
+with segmentation:
+    st.subheader("ABC-XYZ 盘点矩阵")
+    st.caption("使用开盘前的 42 天历史。ABC 依据需求件数 × 采购单价；XYZ 依据需求变异系数 CV。")
+    matrix = {}
+    for xyz in "XYZ":
+        matrix[xyz] = []
+        for abc in "ABC":
+            code = abc + xyz
+            floor, quantile = BUFFER_RULES[code]
+            names = "、".join(sku for sku, seg in selected.segments.items() if seg.code == code)
+            matrix[xyz].append(f"{floor} 天 / P{quantile * 100:.0f}  |  {names or '无商品'}")
+    st.dataframe(pd.DataFrame(matrix, index=list("ABC")), width="stretch")
+    details = pd.DataFrame([
+        {"SKU": sku, "分层": seg.code, "暖机价值（元）": round(seg.value_cents / 100, 2),
+         "价值贡献": f"{seg.share:.2%}", "累计贡献": f"{seg.cumulative_share:.2%}",
+         "CV": "—" if seg.cv is None else f"{seg.cv:.3f}"}
+        for sku, seg in selected.segments.items()
+    ])
+    st.dataframe(details, hide_index=True, width="stretch")
+    st.caption("A/B/C 按价值累计 70% / 90% 分界，跨界 SKU 留在较高一档。X≤0.30，Y≤0.60，其他为 Z。"
+               "风险分层采用矩阵的最低天数与预测低估分位数；静态优先级继续用于缺货评分和关键 SKU KPI。")
 
 with audit:
     st.subheader("商品库存和供需变化")

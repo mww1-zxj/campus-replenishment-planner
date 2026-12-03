@@ -38,7 +38,8 @@ def export(data_dir, results_dir, destination, run_id):
          {}),
         ("daily_plan", results_dir / "daily_plan.csv",
          "plan_date sku stock_open received stock_close open_order_units safety_stock forecast_today "
-         "actual_demand sold lost regular_units rush_units order_cost_yuan shortage_offset priority alerts",
+         "actual_demand sold lost regular_units rush_units order_cost_yuan shortage_offset priority alerts "
+         "unit_cents abc_xyz demand_cv coverage_days high_inventory",
          {"plan_date": "day", "actual_demand": "demand", "shortage_offset": "first_shortage_in_days"}),
         ("procurement_order", results_dir / "orders.csv",
          "order_date sku procurement_mode quantity cost_yuan original_eta simulated_arrival",
@@ -50,7 +51,17 @@ def export(data_dir, results_dir, destination, run_id):
     statements = ["USE campus_supply_plan;\nSTART TRANSACTION;\n"]
     for table, path, fields, aliases in sources:
         columns = fields.split()
-        rows = [[row[aliases.get(col, col)] for col in columns] for row in read_csv(path)]
+        rows = []
+        nullable_upgrade = {"unit_cents", "abc_xyz", "demand_cv", "coverage_days", "high_inventory"}
+        for row in read_csv(path):
+            values = []
+            for col in columns:
+                name = aliases.get(col, col)
+                value = row.get(name) if table == "daily_plan" and col in nullable_upgrade else row[name]
+                if name == "high_inventory" and value not in ("", None):
+                    value = {"true": 1, "false": 0, "1": 1, "0": 0}[str(value).lower()]
+                values.append(value)
+            rows.append(values)
         master = table == "sku_master"
         if not master:
             columns.insert(0, "run_id")

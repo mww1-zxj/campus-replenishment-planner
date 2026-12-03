@@ -36,11 +36,26 @@ CREATE TABLE IF NOT EXISTS daily_plan (
     shortage_offset INT UNSIGNED NULL,
     priority INT UNSIGNED NOT NULL,
     alerts VARCHAR(120) NOT NULL,
+    unit_cents INT UNSIGNED NULL,
+    abc_xyz CHAR(2) NULL,
+    demand_cv DECIMAL(14,8) NULL,
+    coverage_days DECIMAL(20,2) NULL,
+    high_inventory BOOLEAN NULL,
     PRIMARY KEY (run_id, plan_date, sku),
     FOREIGN KEY (sku) REFERENCES sku_master(sku),
     CHECK (stock_close + sold = stock_open),
     CHECK (sold + lost = actual_demand)
 );
+
+-- Older installations keep the original rows. A single ALTER upgrades v1.
+SET @campus_daily_upgrade = (
+    SELECT IF(COUNT(*) > 0, 'DO 0', 'ALTER TABLE daily_plan ADD COLUMN unit_cents INT UNSIGNED NULL, ADD COLUMN abc_xyz CHAR(2) NULL, ADD COLUMN demand_cv DECIMAL(14,8) NULL, ADD COLUMN coverage_days DECIMAL(20,2) NULL, ADD COLUMN high_inventory BOOLEAN NULL')
+    FROM information_schema.COLUMNS
+    WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'daily_plan' AND COLUMN_NAME = 'unit_cents'
+);
+PREPARE campus_daily_upgrade FROM @campus_daily_upgrade;
+EXECUTE campus_daily_upgrade;
+DEALLOCATE PREPARE campus_daily_upgrade;
 
 CREATE TABLE IF NOT EXISTS procurement_order (
     run_id VARCHAR(64) NOT NULL,
@@ -67,15 +82,37 @@ CREATE TABLE IF NOT EXISTS budget_ledger (
     PRIMARY KEY (run_id, plan_date)
 );
 
+CREATE OR REPLACE VIEW planning_kpi_inputs AS
+SELECT p.*, COALESCE(p.unit_cents, m.unit_cents) AS applied_unit_cents
+FROM daily_plan AS p
+JOIN sku_master AS m ON m.sku = p.sku;
+
 CREATE OR REPLACE VIEW sku_service_kpi AS
-SELECT run_id, sku,
+SELECT run_id, sku, MAX(abc_xyz) AS abc_xyz,
        SUM(actual_demand) AS demand_units,
        SUM(lost) AS unmet_units,
        SUM(sold) / NULLIF(SUM(actual_demand), 0) AS unit_fill_rate,
        SUM(lost > 0) AS stockout_days,
-       SUM(ABS(forecast_today - actual_demand)) / NULLIF(SUM(actual_demand), 0) AS forecast_wape
-FROM daily_plan
+       SUM(ABS(forecast_today - actual_demand)) / NULLIF(SUM(actual_demand), 0) AS forecast_wape,
+       SUM(forecast_today - actual_demand) / NULLIF(SUM(actual_demand), 0) AS forecast_bias,
+       SUM(stock_close * applied_unit_cents)
+           / NULLIF(SUM(sold * applied_unit_cents), 0) AS doh,
+       SUM(high_inventory) AS high_inventory_days
+FROM planning_kpi_inputs
 GROUP BY run_id, sku;
+
+CREATE OR REPLACE VIEW store_service_kpi AS
+SELECT run_id,
+       SUM(sold) / NULLIF(SUM(actual_demand), 0) AS unit_fill_rate,
+       SUM(ABS(forecast_today - actual_demand)) / NULLIF(SUM(actual_demand), 0) AS forecast_wape,
+       SUM(forecast_today - actual_demand) / NULLIF(SUM(actual_demand), 0) AS forecast_bias,
+       SUM(stock_close * applied_unit_cents)
+           / NULLIF(SUM(sold * applied_unit_cents), 0) AS doh,
+       SUM(high_inventory) AS high_inventory_sku_days,
+       SUM(stock_close * applied_unit_cents) / NULLIF(COUNT(DISTINCT plan_date), 0) / 100
+           AS avg_inventory_yuan
+FROM planning_kpi_inputs
+GROUP BY run_id;
 
 CREATE OR REPLACE VIEW cycle_budget_audit AS
 SELECT run_id, cycle_no,

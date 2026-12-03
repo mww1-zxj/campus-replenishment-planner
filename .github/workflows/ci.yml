@@ -32,3 +32,19 @@ jobs:
           done
           rows=$(docker exec "$MYSQL_CONTAINER" mysql -u root -plocal-ci -Nse 'SELECT COUNT(*) FROM campus_supply_plan.daily_plan')
           test "$rows" = 672
+          docker exec -i "$MYSQL_CONTAINER" mysql -u root -plocal-ci < sql/schema.sql
+          docker exec "$MYSQL_CONTAINER" mysql -u root -plocal-ci -Nse \
+            "SELECT forecast_bias,doh,high_inventory_sku_days,avg_inventory_yuan \
+            FROM campus_supply_plan.store_service_kpi WHERE run_id = 'campus-demo'" \
+            > outputs/mysql_kpis.tsv
+          python - <<'PY'
+          import csv
+          from pathlib import Path
+          with Path("outputs/metrics.csv").open(encoding="utf-8-sig") as file:
+              expected = next(row for row in csv.DictReader(file)
+                              if row["policy"] == "adaptive" and row["scenario"] == "combined")
+          sql = Path("outputs/mysql_kpis.tsv").read_text().strip().split("\t")
+          keys = ("forecast_bias", "doh", "high_inventory_sku_days", "avg_inventory_yuan")
+          for name, actual in zip(keys, sql, strict=True):
+              assert abs(float(expected[name]) - float(actual)) < 0.0002, (name, actual)
+          PY

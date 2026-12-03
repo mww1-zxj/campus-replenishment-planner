@@ -9,6 +9,7 @@ from statistics import mean
 from planner.allocation import Option, allocate
 from planner.data import HISTORY_DAYS, DailyDemand, Product, validate
 from planner.forecast import choose_model, normalize, positive_error_buffer, profile
+from planner.segmentation import BUFFER_RULES, Segment, classify
 
 POLICIES = {
     "fixed": "固定安全库存",
@@ -31,6 +32,7 @@ class Settings:
     review_days: int = 5
     cycle_days: int = 28
     delay_days: int = 2
+    overflow_days: int = 14
 
     def __post_init__(self) -> None:
         if not (
@@ -39,6 +41,7 @@ class Settings:
             and 1 <= self.review_days <= 14
             and self.cycle_days >= 1
             and 0 <= self.delay_days <= 14
+            and self.overflow_days >= 1
         ):
             raise ValueError("预算、备用金或天数参数无效。")
 
@@ -84,12 +87,16 @@ class Result:
     items: list[dict]
     days: list[dict]
     orders: list[dict]
+    segments: dict[str, Segment]
 
     def metrics(self) -> dict:
         actual = sum(row["demand"] for row in self.items)
         unmet = sum(row["lost"] for row in self.items)
         critical = [row for row in self.items if row["priority"] >= 3]
         critical_demand = sum(row["demand"] for row in critical)
+        signed_error = sum(row["forecast_today"] - row["demand"] for row in self.items)
+        inventory_cost = sum(row["stock_close"] * row["unit_cents"] for row in self.items)
+        sold_cost = sum(row["sold"] * row["unit_cents"] for row in self.items)
         return {
             "policy": self.policy,
             "scenario": self.scenario,
@@ -101,6 +108,9 @@ class Result:
                 sum(abs(row["forecast_today"] - row["demand"]) for row in self.items) / actual
                 if actual else None
             ),
+            "forecast_bias": signed_error / actual if actual else None,
+            "doh": inventory_cost / sold_cost if sold_cost else None,
+            "high_inventory_sku_days": sum(row["high_inventory"] for row in self.items),
             "lost_units": unmet,
             "stockout_sku_days": sum(row["lost"] > 0 for row in self.items),
             "avg_inventory_yuan": mean(row["inventory_yuan"] for row in self.days),
@@ -121,19 +131,25 @@ def regular_delay(product: Product, index: int, scenario: str, settings: Setting
     return settings.delay_days if product.delay_exposed and disrupted else 0
 
 
+def inventory_risk(on_hand: int, average: float, limit: int) -> tuple[float | None, bool]:
+    coverage = on_hand / average if average else None
+    excess = on_hand > 0 and (coverage is None or coverage > limit)
+    return coverage, excess
+
+
 def cover_buffer(demand: tuple[float, ...], lead: int, days: int) -> float:
     return sum(demand[lead:lead + days])
 
 
 def safety_stock(policy: str, product: Product, history: list[float],
-                 demand: tuple[float, ...], model: str, settings: Settings) -> int:
+                 demand: tuple[float, ...], model: str, settings: Settings, segment: Segment) -> int:
     if policy == "fixed":
         return product.fixed_buffer
     if policy == "cover":
         return math.ceil(cover_buffer(demand, product.lead, settings.cover_days))
-    critical = product.priority >= 3
-    floor = cover_buffer(demand, product.lead, 2 if critical else 1)
-    uncertainty = positive_error_buffer(history, product.lead, model, 0.95 if critical else 0.80)
+    floor_days, quantile = segment.buffer_rule
+    floor = cover_buffer(demand, product.lead, floor_days)
+    uncertainty = positive_error_buffer(history, product.lead, model, quantile)
     return math.ceil(max(floor, uncertainty))
 
 
@@ -206,7 +222,9 @@ def simulate(products: tuple[Product, ...], records: list[DailyDemand], policy: 
     pipelines: dict[str, list[Shipment]] = {p.sku: [] for p in products}
     initial_regular = settings.budget_cents - settings.reserve_cents
     regular_left, rush_left = 0, 0
-    result = Result(policy, scenario, [], [], [])
+    segments = classify(products, {sku: history[:HISTORY_DAYS] for sku, history in actual.items()})
+    max_buffer_days = max(days for days, _ in BUFFER_RULES.values())
+    result = Result(policy, scenario, [], [], [], segments)
 
     for i, day in enumerate(dates[HISTORY_DAYS:], HISTORY_DAYS):
         elapsed = i - HISTORY_DAYS
@@ -229,10 +247,10 @@ def simulate(products: tuple[Product, ...], records: list[DailyDemand], policy: 
                 receipts[order.expected - i] += order.units
             history = normalize(actual[sku][:i], factors[sku][:i])
             model = choose_model(history)
-            horizon = p.lead + max(settings.cover_days, settings.review_days, 2)
+            horizon = p.lead + max(settings.cover_days, settings.review_days, max_buffer_days)
             calendar = factors[sku][i:i + horizon]
             demand = profile(history, calendar + [1.0] * (horizon - len(calendar)), model)
-            safety = safety_stock(policy, p, history, demand, model, settings)
+            safety = safety_stock(policy, p, history, demand, model, settings, segments[sku])
             plans[sku] = ItemPlan(p, stock[sku], dict(receipts), demand[:p.lead + settings.review_days], model, safety)
 
         before = {sku: plan.project() for sku, plan in plans.items()}
@@ -269,6 +287,7 @@ def simulate(products: tuple[Product, ...], records: list[DailyDemand], policy: 
             sold = min(plan.stock, demand)
             stock[sku] = plan.stock - sold
             average = mean(plan.demand[:p.lead])
+            coverage, excess = inventory_risk(plan.stock, average, settings.overflow_days)
             signals = []
             if shortage_offset == 0:
                 signals.append("今日预计缺货")
@@ -278,15 +297,20 @@ def simulate(products: tuple[Product, ...], records: list[DailyDemand], policy: 
                 signals.append("到货改期")
             if budget_limited:
                 signals.append("预算限配")
+            if excess:
+                signals.append("高库存预警")
             if rush.quantity:
                 signals.append("启用备用金")
             if not signals and order.quantity:
                 signals.append("触发补货")
             result.items.append({
                 "day": day, "sku": sku, "name": p.name, "priority": p.priority,
-                "supplier": p.supplier, "stock_open": plan.stock, "stock_close": stock[sku],
+                "supplier": p.supplier, "unit_cents": p.unit_cents, "pack": p.pack,
+                "abc_xyz": segments[sku].code, "demand_cv": segments[sku].cv,
+                "stock_open": plan.stock, "stock_close": stock[sku],
                 "received": received[sku], "open_order_units": open_units[sku],
-                "lead_days": p.lead, "coverage_days": round(plan.stock / average, 2) if average else None,
+                "lead_days": p.lead, "coverage_days": round(coverage, 2) if coverage is not None else None,
+                "high_inventory": excess,
                 "safety_stock": plan.safety,
                 "reorder_point": math.ceil(sum(plan.demand[:p.lead]) + plan.safety),
                 "forecast_today": round(plan.demand[0], 3), "forecast_model": plan.model,

@@ -97,7 +97,7 @@ with operations:
                "safety_stock", "first_shortage_in_days", "regular_units", "rush_units",
                "order_cost_yuan", "projected_avoided_loss"]
     st.dataframe(display[visible].rename(columns=TABLE_COLUMNS), hide_index=True, width="stretch")
-    st.caption("预计短缺基于下单前的在手和已知在途。高库存按现货覆盖门槛判断，有现货但交期内预测为零也预警。")
+    st.caption("预计短缺基于下单前的在手和已知在途。高库存按未来 7 天日均预测覆盖门槛判断，有现货但未来 7 天预测为零也预警。")
     day_orders = orders.loc[orders["day"] == selected_day, list(ORDER_COLUMNS)]
     actions = st.columns([1, 2])
     with actions[0]:
@@ -175,15 +175,24 @@ with segmentation:
             names = "、".join(sku for sku, seg in selected.segments.items() if seg.code == code)
             matrix[xyz].append(f"{floor} 天 / P{quantile * 100:.0f}  |  {names or '无商品'}")
     st.dataframe(pd.DataFrame(matrix, index=list("ABC")), width="stretch")
-    details = pd.DataFrame([
-        {"SKU": sku, "分层": seg.code, "暖机价值（元）": round(seg.value_cents / 100, 2),
-         "价值贡献": f"{seg.share:.2%}", "累计贡献": f"{seg.cumulative_share:.2%}",
-         "CV": "—" if seg.cv is None else f"{seg.cv:.3f}"}
-        for sku, seg in selected.segments.items()
-    ])
-    st.dataframe(details, hide_index=True, width="stretch")
+    priorities = items.drop_duplicates("sku").set_index("sku")["priority"].to_dict()
+    details = []
+    for sku, seg in selected.segments.items():
+        priority = int(priorities[sku])
+        eff_floor, eff_quantile = seg.effective_buffer_rule(priority)
+        rule_text = f"{eff_floor} 天 / P{eff_quantile * 100:.0f}"
+        if (eff_floor, eff_quantile) != seg.buffer_rule:
+            rule_text += "（VED 保底）"
+        details.append({
+            "SKU": sku, "保供优先级": priority, "分层": seg.code,
+            "暖机价值（元）": round(seg.value_cents / 100, 2),
+            "价值贡献": f"{seg.share:.2%}", "累计贡献": f"{seg.cumulative_share:.2%}",
+            "CV": "—" if seg.cv is None else f"{seg.cv:.3f}",
+            "实际缓冲规则": rule_text,
+        })
+    st.dataframe(pd.DataFrame(details), hide_index=True, width="stretch")
     st.caption("A/B/C 按价值累计 70% / 90% 分界，跨界 SKU 留在较高一档。X≤0.30，Y≤0.60，其他为 Z。"
-               "风险分层采用矩阵的最低天数与预测低估分位数；静态优先级继续用于缺货评分和关键 SKU KPI。")
+               "风险分层采用矩阵的最低天数与预测低估分位数，并对关键刚需品（保供优先级 ≥ 3）施加至少 2 天 / P95 的 VED 底线保护。")
 
 with audit:
     st.subheader("商品库存和供需变化")
